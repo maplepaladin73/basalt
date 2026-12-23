@@ -7,6 +7,7 @@
 
 #include "basalt/model/loop/schedule.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -72,8 +73,8 @@ Geometry mini() {
 }
 
 // a configuration-only adapter for `passes` passes over [lb, le) (host tables alone; no device)
-bool config_only(int passes, int64_t lb, int64_t le, int64_t n_layers, basalt::models::museglimmer::LoopAdapter& a,
-                 std::string& err) {
+bool config_only(int passes, int64_t lb, int64_t le, int64_t n_layers, int64_t mixer_layer,
+                 basalt::models::museglimmer::LoopAdapter& a, std::string& err) {
     lp::Checkpoint ck;
     lp::Config& c = ck.cfg;
     c.passes = passes;
@@ -83,6 +84,7 @@ bool config_only(int passes, int64_t lb, int64_t le, int64_t n_layers, basalt::m
     c.core_le = le;
     c.coda = 0;
     c.n_slots = 3;
+    if (mixer_layer >= lb && mixer_layer < le) c.mixer_layers = {mixer_layer};
     ck.gs.assign((size_t) std::max(passes - 1, 0), {});
     ck.gm.assign((size_t) std::max(passes - 1, 0), {});
     return a.upload(ck, err);
@@ -155,7 +157,7 @@ std::string write_zero_init_adapter(const fs::path& root, const Geometry& g) {
     lora("core_steps.0.layer.self_attn.k_proj.", kd);
     lora("core_steps.0.layer.mlp.up_proj.", F);
     const std::string meta =
-        "{\"version\":3,\"T_max\":3,\"loop_config\":{\"mode\":\"gated_workspace\",\"core_start\":4,\"core_end\":6,"
+        "{\"version\":3,\"T_max\":2,\"loop_config\":{\"mode\":\"gated_workspace\",\"core_start\":4,\"core_end\":6,"
         "\"num_passes\":2,\"max_passes\":3,\"max_trained_passes\":2,\"hc_count\":1,\"hidden_size\":" + std::to_string(E) +
         ",\"entry_rank\":1,\"mixer_rank\":1,\"lora_alpha\":2,\"coda_lora_layers\":0,\"per_pass_conditioning\":true,"
         "\"delta_rms_match\":true,\"loop_cd_omega\":0,\"loop_cd_ref\":\"first\",\"loop_cd_rms_match\":true,"
@@ -356,7 +358,7 @@ int main() {
         // the visit list of the real shape, T=2, core [18, 34): each target's delta lands once per LoRA visit
         LoopAdapter ad;
         std::string err;
-        check(config_only(2, 18, 34, 52, ad, err), "the configuration-only adapter: " + err);
+        check(config_only(2, 18, 34, 52, 19, ad, err), "the configuration-only adapter: " + err);
         const std::vector<LoopStep> steps = loop_steps(g, &ad, 0, 52);
         int lora_visits = 0;
         std::map<int, int> per_target;
@@ -428,7 +430,7 @@ int main() {
     {
         LoopAdapter one;
         std::string err;
-        check(config_only(1, 18, 34, 52, one, err), "the T=1 configuration-only adapter: " + err);
+        check(config_only(1, 18, 34, 52, 19, one, err), "the T=1 configuration-only adapter: " + err);
         check(!one.on() && !one.config().on(), "T=1 is off (the base path)");
         const std::vector<LoopStep> plain = loop_steps(g, nullptr, 0, 52), t1 = loop_steps(g, &one, 0, 52);
         bool same = plain.size() == t1.size() && plain.size() == 52;
@@ -446,7 +448,8 @@ int main() {
         const std::string path = write_zero_init_adapter(root, mg);
         lp::Checkpoint ck;
         std::string err;
-        check(loop_checkpoint_read(path, 0, mg, ck, err), "the zero-init checkpoint reads: " + err);
+        const bool read_ok = loop_checkpoint_read(path, 0, mg, ck, err);
+        check(read_ok, "the zero-init checkpoint reads: " + err);
         check(ck.cfg.on() && ck.cfg.passes == 2 && ck.cfg.core_lb == 4 && ck.cfg.core_le == 6, "T=2, core [4, 6)");
         check(ck.loras.empty() && ck.zero_loras == 3, "B = 0: the reader skips every LoRA pair (an exact no-op)");
         bool gates_zero = true;
@@ -458,7 +461,7 @@ int main() {
         (void) looped;
         // the looped visit list for the same configuration, with its extra passes
         LoopAdapter ad;
-        check(config_only(2, 4, 6, mg.n_layers, ad, err), "the miniature adapter: " + err);
+        check(config_only(2, 4, 6, mg.n_layers, 4, ad, err), "the miniature adapter: " + err);
         const std::vector<LoopStep> v2 = loop_steps(mg, &ad, 0, mg.n_layers);
         int anchors = 0, entries = 0, mprev = 0, mixers = 0, loras = 0;
         for (const LoopStep& v : v2) {
@@ -468,8 +471,8 @@ int main() {
             mixers += v.mixer >= 0;
             loras += v.lora >= 0;
         }
-        check(v2.size() == 10 && anchors == 1 && entries == 1 && mprev == 1 && mixers == 2 && loras == 2,
-              "T=2 over [4, 6): 10 visits, 1 anchor, 1 entry, 1 M save, 2 mixers, 2 LoRA sets");
+        check(v2.size() == 10 && anchors == 1 && entries == 1 && mprev == 1 && mixers == 1 && loras == 2,
+              "T=2 over [4, 6): 10 visits, 1 anchor, 1 entry, 1 M save, 1 mixer (pass 1), 2 LoRA sets");
         const MiniModel m(mg);
         std::vector<float> input((size_t) mg.n_embd);
         for (int i = 0; i < mg.n_embd; ++i) input[(size_t) i] = (float) (i * 5 % 13 - 6) / 8.0f;
