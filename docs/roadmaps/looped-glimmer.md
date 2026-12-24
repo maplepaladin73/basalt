@@ -340,3 +340,7 @@ Strata's schema.
   `--loop-adapter`/`--loop-passes` read before the split and uploaded on the core's card, `ModelDesc::state_identity`
   and `Session::disk_identity_extra` carry the adapter hash + T; CPU test `museglimmer_loop_ckpt_test` (57 checks) passes
   (`ctest -R museglimmer_loop` 3/3, `ctest -R loop` 8/8).
+- 2026-12-24 (task-d338a986, PR #12): SFT data pipeline — `training/loop_glimmer/sft/` (`pools.py`, `verifiers.py`,
+  `teacher.py`, `sampler.py`, `dedup.py`, `build.py`) + `test_sft.py`; `unittest discover -s training/loop_glimmer`
+  146 tests OK (61 in `test_sft.py`), dry-run CLI writes `dedup_report.json`; report
+  `research/loop-glimmer/sft-pipeline.md`. No generation run, no downloads.
