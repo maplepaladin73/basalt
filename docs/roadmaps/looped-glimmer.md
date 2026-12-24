@@ -245,6 +245,12 @@ exam-style run). More thorough testing only if looping + adapter training works 
             assistant tokens + KL anchor to the unlooped base, AdamW LR groups per plan §3.1, warm-up + cosine,
             `--freeze-lora-steps` gate warm-up, `ckpt_<step>` via `export.py` every N steps, `gate_diagnostics`
             logging, resume) and `test_train.py` (tiny synthetic config, CPU) (task-ac6bfa00).
+- [x] SFT data pipeline (plan §2): `training/loop_glimmer/sft/` — `pools.py` (seeded synthetic pools, bucket mix
+      math 30 / logic 20 / coding-bugfix 25 / coding-algorithm 15 / agent-tool 10 + retention 15–25 %),
+      `verifiers.py` (exact/sympy math, logic solvers, AST + subprocess code checks with fail-before/pass-after,
+      agent/tool structural validator), `teacher.py` (deepseek-v4.1-flash JSON verdicts, concurrency ≤4, retry/backoff),
+      `sampler.py` (on-policy Glummer :8011, k 4–8, temp 0.8, top_p 0.95), `dedup.py` (BenchmarkDedup),
+      `build.py` (CLI + provenance) and `test_sft.py` (stubbed HTTP, no network) (task-d338a986).
 - [ ] Train v1 adapter on the **5090** (Rob 2026-12-23 16:37: use the 5090 for training, not the Spark pair); evaluate looped vs baseline on the benchmark suite. Training needs the 5090 to itself: :8011 (Glimmer) is stopped for the training window and restarted after.
 - [ ] Iterate: pass count, block size, targets, gate shape, LoopCD ω.
 
