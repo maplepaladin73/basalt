@@ -196,6 +196,44 @@ class SyntheticDequantTests(unittest.TestCase):
             B.decode_scales(np.zeros(10, dtype=np.uint8), 128, 64)
 
 
+class TorchDequantTests(unittest.TestCase):
+    """`nvfp4_planes_to_bf16` (the torch dequant used by the trainer) against `to_bf16`."""
+
+    def test_matches_to_bf16_exactly(self):
+        for rows, K, seed in ((128, 64, 0), (256, 128, 3), (384, 192, 7)):
+            raw, _ = make_planes(rows, K, seed=seed)
+            codes, scales = B._split_packed(raw, rows, K)
+            self.assertEqual(tuple(codes.shape), (rows, K // 2))
+            self.assertEqual(codes.dtype, torch.uint8)
+            self.assertEqual(tuple(scales.shape), (rows * K // 16,))
+            self.assertEqual(scales.dtype, torch.uint8)
+            self.assertEqual(codes.numel() + scales.numel(), B.planes_bytes(rows, K))
+            got = B.nvfp4_planes_to_bf16(codes, scales, rows, K)
+            want = B.to_bf16(raw, rows, K)
+            self.assertEqual(got.dtype, torch.bfloat16)
+            self.assertEqual(tuple(got.shape), (rows, K))
+            self.assertTrue(torch.equal(got, want), msg=f"{rows} x {K}")
+
+    def test_matches_to_bf16_across_dequant_chunks(self):
+        rows, K = 4224, 64  # 33 row blocks: crosses the 2048-row chunk boundary
+        g = torch.Generator().manual_seed(19)
+        codes = torch.randint(0, 256, (rows, K // 2), generator=g, dtype=torch.uint8)
+        scales = torch.randint(0, 0x7F, (rows * K // 16,), generator=g, dtype=torch.uint8)
+        raw = codes.numpy().tobytes() + scales.numpy().tobytes()
+        got = B.nvfp4_planes_to_bf16(codes, scales, rows, K)
+        self.assertTrue(torch.equal(got, B.to_bf16(raw, rows, K)))
+
+    def test_rejects_bad_input(self):
+        raw, _ = make_planes(128, 64)
+        codes, scales = B._split_packed(raw, 128, 64)
+        with self.assertRaises(ValueError):
+            B.nvfp4_planes_to_bf16(codes, scales, 129, 64)
+        with self.assertRaises(ValueError):
+            B.nvfp4_planes_to_bf16(codes[:-1], scales, 128, 64)
+        with self.assertRaises(ValueError):
+            B.nvfp4_planes_to_bf16(codes, scales[:-1], 128, 64)
+
+
 class SyntheticPackTests(unittest.TestCase):
     """BasePack against a tiny synthetic .basalt pack: gguf section + meta tensor table, one layer."""
 
@@ -247,6 +285,26 @@ class SyntheticPackTests(unittest.TestCase):
         self.assertEqual(w.scale, self.scale2)
         self.assertEqual(p.read_f32("blk.0.attn_qgkv.scale"), self.scale2)
 
+    def test_nvfp4_packed_round_trip(self):
+        p = B.BasePack(self.path)
+        pw = p.nvfp4_packed("blk.0.attn_qgkv.weight")
+        self.assertIsInstance(pw, B.PackedWeight)
+        self.assertEqual((pw.rows, pw.K), (self.rows, self.K))
+        self.assertEqual(pw.scale, self.scale2)
+        self.assertEqual(pw.nbytes, B.planes_bytes(self.rows, self.K))
+        self.assertEqual(pw.codes.dtype, torch.uint8)
+        self.assertEqual(pw.scales.dtype, torch.uint8)
+        self.assertEqual(tuple(pw.codes.shape), (self.rows, self.K // 2))
+        self.assertEqual(tuple(pw.scales.shape), (self.rows * self.K // 16,))
+        # the packed bytes are the raw NVFP4_PLANES buffer: codes then tiled scales
+        raw = p.read_raw("blk.0.attn_qgkv.weight")
+        self.assertEqual(pw.codes.numpy().tobytes(), raw[: self.rows * (self.K // 2)])
+        self.assertEqual(pw.scales.numpy().tobytes(), raw[self.rows * (self.K // 2):])
+        # dequantize on demand gives exactly the bf16 weight
+        got = B.nvfp4_planes_to_bf16(pw.codes, pw.scales, pw.rows, pw.K)
+        self.assertTrue(torch.equal(got, p.nvfp4("blk.0.attn_qgkv.weight").values))
+        self.assertTrue(torch.equal(got.float(), torch.from_numpy(self.vals)))
+
     def test_norm_vector(self):
         p = B.BasePack(self.path)
         v = p.read_bf16_vector("blk.0.attn_norm.weight")
@@ -267,6 +325,81 @@ class SyntheticPackTests(unittest.TestCase):
             p.read_bf16_vector("blk.0.attn_qgkv.weight")
         with self.assertRaises(IndexError):
             p.layer(1)
+
+
+class SyntheticPackedLayerTests(unittest.TestCase):
+    """`layer_packed`, `token_embd_packed`, `output_packed` on a full tiny synthetic pack."""
+
+    @classmethod
+    def setUpClass(cls):
+        from tools.model_file import ModelWriter
+
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.rows, cls.K = 128, 64
+        norm = torch.tensor([0.25, -0.5, 1.0, 2.0] * 16, dtype=torch.bfloat16)
+        norm_bytes = norm.contiguous().view(torch.uint16).numpy().tobytes()
+        weights = [n.format(i=i) for i in range(2) for k, n in B.LAYER_TENSORS.items() if "norm" not in k]
+        norms = [n.format(i=i) for i in range(2) for k, n in B.LAYER_TENSORS.items() if "norm" in k]
+        weights += [B.TOP_TENSORS["token_embd"], B.TOP_TENSORS["output"]]
+        norms += [B.TOP_TENSORS["output_norm"]]
+        cls.raws, gguf, meta, cls.scales = {}, b"", {"tensors": {}}, {}
+        for idx, name in enumerate(weights):
+            raw, _ = make_planes(cls.rows, cls.K, seed=idx)
+            cls.raws[name] = raw
+            off = len(gguf)
+            gguf += raw
+            meta["tensors"][name] = {"type": "NVFP4_PLANES", "type_id": 45, "shape": [cls.K, cls.rows],
+                                     "bytes": len(raw), "offset": off}
+            sc = 0.125 * (idx + 1)
+            cls.scales[name] = sc
+            sname = B.scale_name(name)
+            off = len(gguf)
+            gguf += np.float32(sc).tobytes()
+            meta["tensors"][sname] = {"type": "F32", "type_id": 0, "shape": [1], "bytes": 4, "offset": off}
+        for idx, name in enumerate(norms):
+            off = len(gguf)
+            gguf += norm_bytes
+            meta["tensors"][name] = {"type": "BF16", "type_id": 30, "shape": [cls.K],
+                                     "bytes": len(norm_bytes), "offset": off}
+        cls.path = os.path.join(cls.tmp.name, "tiny_full.basalt")
+        w = ModelWriter(cls.path)
+        w.add_bytes("gguf", gguf)
+        w.add_bytes("meta", json.dumps(meta).encode())
+        w.close()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_layer_packed(self):
+        p = B.BasePack(self.path)
+        self.assertEqual(p.n_layers, 2)
+        for i in range(2):
+            lp = p.layer_packed(i)
+            self.assertIsInstance(lp, B.LayerPacked)
+            lb = p.layer(i)
+            for key in ("qgkv", "o", "gate", "up", "down"):
+                pw = getattr(lp, key)
+                self.assertIsInstance(pw, B.PackedWeight)
+                name = B.LAYER_TENSORS[key].format(i=i)
+                self.assertEqual((pw.rows, pw.K), (self.rows, self.K))
+                self.assertEqual(pw.scale, self.scales[name])
+                self.assertEqual(tuple(pw.codes.shape), (self.rows, self.K // 2))
+                got = B.nvfp4_planes_to_bf16(pw.codes, pw.scales, pw.rows, pw.K)
+                self.assertTrue(torch.equal(got, getattr(lb, key).values), msg=f"layer {i} {key}")
+            for key in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"):
+                self.assertTrue(torch.equal(getattr(lp, key), getattr(lb, key)))
+        with self.assertRaises(IndexError):
+            p.layer_packed(2)
+
+    def test_top_level_packed(self):
+        p = B.BasePack(self.path)
+        for getter, ref in ((p.token_embd_packed, p.token_embd), (p.output_packed, p.output)):
+            pw = getter()
+            self.assertIsInstance(pw, B.PackedWeight)
+            self.assertEqual(pw.nbytes, B.planes_bytes(self.rows, self.K))
+            got = B.nvfp4_planes_to_bf16(pw.codes, pw.scales, pw.rows, pw.K)
+            self.assertTrue(torch.equal(got, ref().values))
 
 
 @unittest.skipUnless(os.path.exists(B.DEFAULT_PACK), "real pack not present")
@@ -304,6 +437,25 @@ class RealPackMetaTests(unittest.TestCase):
             self.assertEqual(self.p.rows_k(name), shape, name)
             self.assertEqual(e["bytes"], B.planes_bytes(*shape), name)
             self.assertIn(B.scale_name(name), self.t, name)
+
+    def test_packed_text_base_size(self):
+        """The plan's 14.59 GiB packed budget: codes + tiled scales for every text weight (meta bytes)."""
+        names = []
+        for i in range(self.p.n_layers):
+            for key, tmpl in B.LAYER_TENSORS.items():
+                if "norm" not in key:
+                    names.append(tmpl.format(i=i))
+        names += [B.TOP_TENSORS["token_embd"], B.TOP_TENSORS["output"]]
+        total = sum(int(self.t[n]["bytes"]) for n in names)
+        self.assertEqual(len(names), 52 * 5 + 2)
+        for n in names:
+            self.assertEqual(int(self.t[n]["bytes"]), B.planes_bytes(*self.p.rows_k(n)), n)
+        gib = total / 2 ** 30
+        self.assertAlmostEqual(gib, 14.59, places=2)
+        self.assertLess(gib, 15.0)
+        # every text weight fits left-shift: packed is well under the 32.6 GB RTX 5090, bf16 is not
+        self.assertGreater(sum(int(self.t[n]["shape"][1]) * int(self.t[n]["shape"][0]) * 2
+                               for n in names) / 2 ** 30, 50.0)
 
     def test_norms_and_scales(self):
         e = self.p.entry("blk.0.attn_norm.weight")
