@@ -668,17 +668,34 @@ class Trainer:
         h_b = hid_b[b_idx, t_idx] if hid_b is not None else None
         tgt = targets_tok[b_idx, t_idx]
 
+        def _chunk_terms(hs: torch.Tensor, hb: Optional[torch.Tensor], tg: torch.Tensor):
+            """One logit chunk: CE(targets) and, with hb, KL(base || student), summed over positions."""
+            z_s = head_logits(hs, self.base, self.geo)
+            ce_c = F.cross_entropy(z_s, tg, reduction="sum")
+            if hb is None:
+                return ce_c, z_s.sum() * 0.0
+            z_b = head_logits(hb, self.base, self.geo)
+            # KL(base || student): sum_v p_base (log p_base - log p_student)
+            kl_c = F.kl_div(F.log_softmax(z_s, dim=-1), F.softmax(z_b, dim=-1), reduction="sum")
+            return ce_c, kl_c
+
         ce_sum = hid_s.sum() * 0.0
         kl_sum = hid_s.sum() * 0.0
+        # Checkpoint every chunk: the per-chunk log-softmax/softmax tensors are not kept for the
+        # backward (the KL path held ~5 GB for 1.6k supervised positions and OOM'd the 5090); they
+        # (and the head dequant) are recomputed in the backward instead.
+        ckpt_chunks = bool(torch.is_grad_enabled())
         for start in range(0, n_sup, self.logit_chunk):
             end = min(n_sup, start + self.logit_chunk)
-            z_s = head_logits(h_s[start:end], self.base, self.geo)
-            ce_sum = ce_sum + F.cross_entropy(z_s, tgt[start:end], reduction="sum")
-            if h_b is not None:
-                z_b = head_logits(h_b[start:end], self.base, self.geo)
-                # KL(base || student): sum_v p_base (log p_base - log p_student)
-                kl_sum = kl_sum + F.kl_div(F.log_softmax(z_s, dim=-1),
-                                           F.softmax(z_b, dim=-1), reduction="sum")
+            hs = h_s[start:end]
+            hb = h_b[start:end] if h_b is not None else None
+            tg = tgt[start:end]
+            if ckpt_chunks:
+                ce_c, kl_c = torch.utils.checkpoint.checkpoint(_chunk_terms, hs, hb, tg, use_reentrant=False)
+            else:
+                ce_c, kl_c = _chunk_terms(hs, hb, tg)
+            ce_sum = ce_sum + ce_c
+            kl_sum = kl_sum + kl_c
         ce = ce_sum / float(n_sup)
         kl = kl_sum / float(n_sup) if h_b is not None else kl_sum
         loss = ce + float(lam_kl) * kl
