@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 import torch
 
+from .base import PackedWeight, nvfp4_planes_to_bf16
 from .config import LoopConfig
 from .dataset import (
     BOS_TEXT,
@@ -148,6 +149,127 @@ def make_trainer(**kw) -> Trainer:
     defaults = dict(lr=2e-2, lora_lr=2e-2, gate_lr=2e-2, logit_chunk=4, seed=0, checkpoint=True)
     defaults.update(kw)
     return Trainer(cfg, base, geo, **defaults)
+
+
+class PackedBaseTests(unittest.TestCase):
+    """Packed NVFP4 weights in train.Weight / BaseModel / Trainer (CPU; shapes are NVFP4-legal)."""
+
+    @staticmethod
+    def packed_cfg() -> LoopConfig:
+        return LoopConfig(
+            n_layers=6, n_embd=128, n_head=4, n_kv=2, hd=32, n_ff=128,
+            core_start=4, core_end=6, coda_lora_layers=0,
+            num_passes=2, max_passes=2, max_trained_passes=2, mixer_layers=(5,),
+            lora_rank=2, lora_alpha=4.0, entry_rank=2, mixer_rank=2,
+        )
+
+    @staticmethod
+    def packed_geo(vocab: int = 128) -> ModelGeometry:
+        return ModelGeometry(
+            n_layers=6, n_embd=128, n_head=4, n_kv=2, hd=32, n_ff=128, vocab=vocab,
+            window=4, rms_eps=1e-5, post_eps=1e-8, q_scale=1.0, rope_base=10000.0,
+            out_mult=1.0, softcap=20.0,
+        )
+
+    @staticmethod
+    def packed_weight(rows: int, K: int, seed: int, scale: float = 0.75) -> PackedWeight:
+        g = torch.Generator().manual_seed(seed)
+        codes = torch.randint(0, 256, (rows, K // 2), generator=g, dtype=torch.uint8)
+        # finite UE4M3 scales in [0.125..1.875]: exponents 6..7, no NaN
+        scales = torch.randint(0x30, 0x40, (rows * K // 16,), generator=g, dtype=torch.uint8)
+        return PackedWeight(rows=rows, K=K, codes=codes, scales=scales, scale=scale)
+
+    def packed_bases(self, seed: int = 3):
+        """A packed base and its bf16 twin with bit-identical values."""
+        cfg = self.packed_cfg()
+        geo = self.packed_geo()
+        shapes = {
+            "qgkv": (cfg.qgkv_out, cfg.n_embd), "o": (cfg.n_embd, cfg.qd),
+            "gate": (cfg.n_ff, cfg.n_embd), "up": (cfg.n_ff, cfg.n_embd),
+            "down": (cfg.n_embd, cfg.n_ff),
+        }
+        k = seed * 100
+        packed_layers, bf16_layers = [], []
+        for _ in range(cfg.n_layers):
+            pw, bw = {}, {}
+            for key, (rows, K) in shapes.items():
+                k += 1
+                p = self.packed_weight(rows, K, k)
+                vals = nvfp4_planes_to_bf16(p.codes, p.scales, rows, K)
+                pw[key] = Weight.from_packed(p)
+                bw[key] = Weight(vals, p.scale)
+            packed_layers.append(FrozenLayer(
+                attn_norm=torch.zeros(cfg.n_embd), qgkv=pw["qgkv"], o=pw["o"],
+                post_attention_norm=torch.zeros(cfg.n_embd), ffn_norm=torch.zeros(cfg.n_embd),
+                gate=pw["gate"], up=pw["up"], down=pw["down"],
+                post_ffw_norm=torch.zeros(cfg.n_embd)))
+            bf16_layers.append(FrozenLayer(
+                attn_norm=torch.zeros(cfg.n_embd), qgkv=bw["qgkv"], o=bw["o"],
+                post_attention_norm=torch.zeros(cfg.n_embd), ffn_norm=torch.zeros(cfg.n_embd),
+                gate=bw["gate"], up=bw["up"], down=bw["down"],
+                post_ffw_norm=torch.zeros(cfg.n_embd)))
+        k += 1
+        emb_p = self.packed_weight(geo.vocab, cfg.n_embd, k)
+        k += 1
+        out_p = self.packed_weight(geo.vocab, cfg.n_embd, k)
+        emb_vals = nvfp4_planes_to_bf16(emb_p.codes, emb_p.scales, geo.vocab, cfg.n_embd)
+        out_vals = nvfp4_planes_to_bf16(out_p.codes, out_p.scales, geo.vocab, cfg.n_embd)
+        packed = BaseModel(layers=packed_layers, token_embd=Weight.from_packed(emb_p),
+                           output=Weight.from_packed(out_p), output_norm=torch.ones(cfg.n_embd))
+        bf16 = BaseModel(layers=bf16_layers, token_embd=Weight(emb_vals, emb_p.scale),
+                         output=Weight(out_vals, out_p.scale), output_norm=torch.ones(cfg.n_embd))
+        return cfg, geo, packed, bf16
+
+    def test_packed_weight_linear_equals_bf16(self):
+        g = torch.Generator().manual_seed(11)
+        for rows, K in ((128, 64), (384, 128)):
+            p = self.packed_weight(rows, K, seed=rows + K)
+            vals = nvfp4_planes_to_bf16(p.codes, p.scales, rows, K)
+            wp = Weight.from_packed(p)
+            wb = Weight(vals, p.scale)
+            x = torch.randn(2, 5, K, generator=g, dtype=torch.bfloat16)
+            yp = wp.linear(x)
+            yb = wb.linear(x)
+            self.assertEqual(yp.dtype, torch.float32)
+            self.assertEqual(tuple(yp.shape), (2, 5, rows))
+            self.assertTrue(torch.equal(yp, yb))
+
+    def test_to_cpu_moves_packed_bytes(self):
+        _, _, packed, _ = self.packed_bases()
+        moved = packed.to("cpu")
+        self.assertIsNot(moved, packed)
+        for a, b in ((packed.token_embd, moved.token_embd), (packed.layers[0].qgkv, moved.layers[0].qgkv)):
+            self.assertIsNotNone(b.packed)
+            self.assertEqual(b.packed.codes.device.type, "cpu")
+            self.assertEqual(b.packed.scales.device.type, "cpu")
+            self.assertTrue(torch.equal(a.packed.codes, b.packed.codes))
+            self.assertTrue(torch.equal(a.packed.scales, b.packed.scales))
+            self.assertEqual(a.scale, b.scale)
+
+    def test_packed_tiny_forward_and_loss_equal_bf16(self):
+        cfg, geo, packed, bf16 = self.packed_bases()
+        ids, mask = tiny_batch(seed=0, batch=1, seq=8, vocab=32)
+        tr_p = Trainer(cfg, packed, geo, lr=1e-4, lora_lr=1e-4, gate_lr=1e-4,
+                       logit_chunk=4, seed=0, checkpoint=False)
+        tr_b = Trainer(cfg, bf16, geo, lr=1e-4, lora_lr=1e-4, gate_lr=1e-4,
+                       logit_chunk=4, seed=0, checkpoint=False)
+        # both trainers added their base as-is (no optimization of the frozen base)
+        for lam in (0.0, 0.1):
+            out_p = tr_p.compute_loss(ids, mask, lam_kl=lam)
+            out_b = tr_b.compute_loss(ids, mask, lam_kl=lam)
+            for key in ("loss", "ce", "kl"):
+                self.assertTrue(torch.equal(out_p[key], out_b[key]), msg=f"lam={lam} {key}")
+            self.assertEqual(out_p["n_sup"], out_b["n_sup"])
+        # gradients on the adapter also match
+        tr_p.optimizer.zero_grad(set_to_none=True)
+        tr_b.optimizer.zero_grad(set_to_none=True)
+        tr_p.compute_loss(ids, mask, lam_kl=0.1)["loss"].backward()
+        tr_b.compute_loss(ids, mask, lam_kl=0.1)["loss"].backward()
+        for (n1, p1), (n2, p2) in zip(tr_p.adapter.named_parameters(), tr_b.adapter.named_parameters()):
+            self.assertEqual(n1, n2)
+            self.assertEqual(p1.grad is None, p2.grad is None, msg=n1)
+            if p1.grad is not None:
+                self.assertTrue(torch.equal(p1.grad, p2.grad), msg=n1)
 
 
 class DatasetTests(unittest.TestCase):

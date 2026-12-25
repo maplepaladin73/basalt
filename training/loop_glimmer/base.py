@@ -140,6 +140,54 @@ def to_bf16(raw, rows: int, K: int) -> torch.Tensor:
     return torch.from_numpy(vals).to(torch.bfloat16)
 
 
+_E2M1_TORCH = torch.from_numpy(E2M1_VALUES.copy())
+_UE4M3_TORCH = torch.from_numpy(UE4M3_VALUES.copy())
+
+# Rows per dequant chunk: the float32 intermediates stay ~CHUNK_ROWS * K * 4 bytes (2048 x 6656 = 52 MiB)
+# instead of the whole matrix (5.0 GiB for the 202112 x 6656 embedding).
+_DEQUANT_CHUNK_ROWS = 2048
+
+
+def nvfp4_planes_to_bf16(codes: torch.Tensor, scales: torch.Tensor, rows: int, K: int) -> torch.Tensor:
+    """`to_bf16` from the packed parts, as torch ops (bit-identical to `dequant_planes`/`to_bf16`).
+
+    `codes` uint8 [rows, K/2] (low nibble = even k, high nibble = odd k) and `scales` uint8
+    [rows*K/16] in the 512-byte tile layout; returns bf16 [rows, K] (no tensor scale).  Runs on the
+    device of `codes`; processed in 128-row-block chunks so only the bf16 result is full-size.
+    """
+    if not fits(rows, K):
+        raise ValueError(f"NVFP4_PLANES matrix {rows} x {K}: rows a multiple of 128 and K a multiple of 64")
+    c = torch.as_tensor(codes, dtype=torch.uint8).reshape(-1)
+    s = torch.as_tensor(scales, dtype=torch.uint8).reshape(-1)
+    if c.numel() != rows * (K // 2):
+        raise ValueError(f"NVFP4_PLANES codes are {c.numel()} bytes, expected {rows * (K // 2)} for {rows} x {K}")
+    if s.numel() != rows * K // 16:
+        raise ValueError(f"NVFP4_PLANES scale plane is {s.numel()} bytes, expected {rows * K // 16} for {rows} x {K}")
+    device = c.device
+    s = s.to(device)
+    c = c.reshape(rows, K // 2)
+    e2m1 = _E2M1_TORCH.to(device)
+    ue4m3 = _UE4M3_TORCH.to(device)
+    out = torch.empty((rows, K), dtype=torch.bfloat16, device=device)
+    # 512-byte tiles per 128-row block x K/64 group blocks: a row block's scales are contiguous.
+    scale_bytes_per_block = (K // 64) * 512
+    step = max(128, (_DEQUANT_CHUNK_ROWS // 128) * 128)
+    for r0 in range(0, rows, step):
+        r1 = min(rows, r0 + step)
+        b0, b1 = r0 // 128, r1 // 128
+        cb = c[r0:r1]
+        sb = s[b0 * scale_bytes_per_block:b1 * scale_bytes_per_block]
+        vals = torch.empty((r1 - r0, K), dtype=torch.float32, device=device)
+        vals[:, 0::2] = e2m1[(cb & 0x0F).to(torch.long)]
+        vals[:, 1::2] = e2m1[(cb >> 4).to(torch.long)]
+        tiles = sb.reshape(b1 - b0, K // 64, 32, 4, 4)  # (row block, group block, r%32, (r%128)//32, g%4)
+        ordered = tiles.permute(0, 3, 2, 1, 4).reshape(r1 - r0, K // 16)
+        scale_vals = ue4m3[ordered.to(torch.long)]
+        vals.reshape(r1 - r0, K // 16, 16).mul_(scale_vals[:, :, None])
+        out[r0:r1] = vals.to(torch.bfloat16)
+    return out
+
+
 # ---- the pack -------------------------------------------------------------
 
 
@@ -150,6 +198,41 @@ class Nvfp4Weight:
 
     values: torch.Tensor
     scale: float
+
+
+@dataclass
+class PackedWeight:
+    """One NVFP4_PLANES matrix still packed (the 14.59 GiB budget, not the 51.88 GiB bf16 expansion).
+
+    `codes` uint8 [rows, K/2] (low nibble = even k, high nibble = odd k), `scales` uint8 [rows*K/16] in
+    the tiled UE4M3 layout, and the FP32 `<name>.scale` multiplier (`Linear::scale`).  Dequantize on
+    demand with `nvfp4_planes_to_bf16(codes, scales, rows, K)`.
+    """
+
+    rows: int
+    K: int
+    codes: torch.Tensor
+    scales: torch.Tensor
+    scale: float
+
+    @property
+    def nbytes(self) -> int:
+        """Packed byte size: rows*K/64*36 (codes + tiled scales)."""
+        return int(self.codes.numel()) + int(self.scales.numel())
+
+
+def _split_packed(raw, rows: int, K: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """NVFP4_PLANES bytes -> (codes uint8 [rows, K/2], tiled scales uint8 [rows*K/16])."""
+    if not fits(rows, K):
+        raise ValueError(f"NVFP4_PLANES matrix {rows} x {K}: rows a multiple of 128 and K a multiple of 64")
+    buf = np.frombuffer(raw, dtype=np.uint8)
+    want = planes_bytes(rows, K)
+    if buf.size != want:
+        raise ValueError(f"NVFP4_PLANES buffer is {buf.size} bytes, expected {want} for {rows} x {K}")
+    code_bytes = rows * (K // 2)
+    codes = torch.from_numpy(buf[:code_bytes].reshape(rows, K // 2).copy())
+    scales = torch.from_numpy(buf[code_bytes:code_bytes + rows * K // 16].copy())
+    return codes, scales
 
 
 @dataclass
@@ -166,6 +249,22 @@ class LayerBase:
     up: Nvfp4Weight  # [F, H]
     down: Nvfp4Weight  # [H, F]
     post_ffw_norm: torch.Tensor  # [H]  centered
+
+
+@dataclass
+class LayerPacked:
+    """LayerBase with its five projections still packed as PackedWeight (codes + tiled scales)."""
+
+    index: int
+    attn_norm: torch.Tensor
+    qgkv: PackedWeight
+    o: PackedWeight
+    post_attention_norm: torch.Tensor
+    ffn_norm: torch.Tensor
+    gate: PackedWeight
+    up: PackedWeight
+    down: PackedWeight
+    post_ffw_norm: torch.Tensor
 
 
 # docs/model-file/museglimmer.md text tensor names, per layer (blk.<i>.) and top level.
@@ -296,11 +395,49 @@ class BasePack:
             post_ffw_norm=self.read_bf16_vector(n["post_ffw_norm"]),
         )
 
+    # ---- packed weights (the 14.59 GiB budget; dequantize on demand) ----
+
+    def nvfp4_packed(self, name: str) -> PackedWeight:
+        """Read a text weight raw: codes + tiled UE4M3 scale bytes (CPU) + its FP32 tensor scale."""
+        e = self.entry(name)
+        if e["type"] != NVFP4_PLANES:
+            raise ValueError(f"{name}: expected {NVFP4_PLANES}, got {e['type']}")
+        rows, K = self.rows_k(name)
+        if planes_bytes(rows, K) != int(e["bytes"]):
+            raise ValueError(f"{name}: {e['bytes']} bytes, expected {planes_bytes(rows, K)} for {rows} x {K}")
+        codes, scales = _split_packed(self.read_raw(name), rows, K)
+        return PackedWeight(rows=rows, K=K, codes=codes, scales=scales,
+                            scale=self.read_f32(scale_name(name)))
+
+    def layer_packed(self, i: int) -> LayerPacked:
+        """Layer i's frozen weights with the five projections still packed (`layer` expanded to bf16)."""
+        if not (0 <= i < self.n_layers):
+            raise IndexError(f"layer {i} outside 0..{self.n_layers - 1}")
+        n = {k: v.format(i=i) for k, v in LAYER_TENSORS.items()}
+        return LayerPacked(
+            index=i,
+            attn_norm=self.read_bf16_vector(n["attn_norm"]),
+            qgkv=self.nvfp4_packed(n["qgkv"]),
+            o=self.nvfp4_packed(n["o"]),
+            post_attention_norm=self.read_bf16_vector(n["post_attention_norm"]),
+            ffn_norm=self.read_bf16_vector(n["ffn_norm"]),
+            gate=self.nvfp4_packed(n["gate"]),
+            up=self.nvfp4_packed(n["up"]),
+            down=self.nvfp4_packed(n["down"]),
+            post_ffw_norm=self.read_bf16_vector(n["post_ffw_norm"]),
+        )
+
     def token_embd(self) -> Nvfp4Weight:
         return self.nvfp4(TOP_TENSORS["token_embd"])
 
+    def token_embd_packed(self) -> PackedWeight:
+        return self.nvfp4_packed(TOP_TENSORS["token_embd"])
+
     def output(self) -> Nvfp4Weight:
         return self.nvfp4(TOP_TENSORS["output"])
+
+    def output_packed(self) -> PackedWeight:
+        return self.nvfp4_packed(TOP_TENSORS["output"])
 
     def output_norm(self) -> torch.Tensor:
         return self.read_bf16_vector(TOP_TENSORS["output_norm"])

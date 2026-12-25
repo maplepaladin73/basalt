@@ -18,7 +18,9 @@ CLI:
       [--lr 1e-4] [--lora-lr 3e-5] [--gate-lr 1e-4] [--dry-run] [--resume CKPT_STEM]
 
 `--dry-run` stops after one optimizer step.  The base weights are read through base.BasePack
-(one tensor at a time); the adapter is mirror.LoopAdapter and checkpoints are written with
+(one tensor at a time) and kept PACKED (NVFP4 codes + tiled UE4M3 scales: 14.59 GiB for the text
+base); each weight is dequantized to bf16 on demand inside Weight.linear and freed after the call
+(plan 1.5).  The adapter is mirror.LoopAdapter and checkpoints are written with
 export.export_adapter (v3 gated_workspace .safetensors + .json sidecar).
 """
 
@@ -39,6 +41,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .base import PackedWeight, nvfp4_planes_to_bf16
 from .config import LoopConfig, TARGET_NAMES
 from .dataset import (
     DEFAULT_CURRENT_DATE,
@@ -69,14 +72,31 @@ DEFAULT_SOFTCAP = 20.0
 
 @dataclass
 class Weight:
-    """A frozen matrices-only weight: `values` [out, in] (bf16 from the pack) and its FP32 tensor scale."""
+    """A frozen matrices-only weight and its FP32 tensor scale.
 
-    values: torch.Tensor
+    Either `values` [out, in] (bf16 from the pack, the unit-test path) or `packed` (the NVFP4 code and
+    scale planes kept packed on the device; the plan's 14.59 GiB base budget).  A packed weight is
+    dequantized to bf16 inside `linear()` and the temporary is freed when the call returns.
+    """
+
+    values: Optional[torch.Tensor] = None
     scale: float = 1.0
+    packed: Optional[PackedWeight] = None
+
+    @classmethod
+    def from_packed(cls, packed: PackedWeight) -> "Weight":
+        return cls(values=None, scale=float(packed.scale), packed=packed)
+
+    def dequant(self) -> torch.Tensor:
+        """The [out, in] bf16 values (the stored tensor for a bf16 weight, a fresh transient when packed)."""
+        if self.packed is None:
+            return self.values
+        p = self.packed
+        return nvfp4_planes_to_bf16(p.codes, p.scales, p.rows, p.K)
 
     def linear(self, x: torch.Tensor) -> torch.Tensor:
         """x @ W^T in the weight's dtype (A16 when values are bf16), accumulated/scaled in FP32."""
-        w = self.values
+        w = self.dequant()
         y = torch.matmul(x.to(w.dtype), w.t())
         return y.float() * float(self.scale)
 
@@ -111,6 +131,10 @@ class BaseModel:
 
     def to(self, device) -> "BaseModel":
         def w(x: Weight) -> Weight:
+            if x.packed is not None:
+                p = x.packed
+                return Weight.from_packed(dataclasses.replace(
+                    p, codes=p.codes.to(device), scales=p.scales.to(device)))
             return Weight(x.values.to(device), x.scale)
 
         def v(t: torch.Tensor) -> torch.Tensor:
@@ -124,22 +148,46 @@ class BaseModel:
         )
 
 
-def base_from_pack(pack) -> BaseModel:
-    """Read the frozen text base of a base.BasePack (every layer, the embedding and the head)."""
+def base_from_pack(pack, *, packed: bool = True) -> BaseModel:
+    """Read the frozen text base of a base.BasePack (every layer, the embedding and the head).
+
+    `packed=True` (the default, plan 1.5) keeps each NVFP4 projection packed (codes + tiled scales,
+    14.59 GiB for the whole text base) and dequantizes on demand inside `Weight.linear()`.
+    `packed=False` reads the expanded bf16 values (51.88 GiB; tests and small packs only).
+    """
     layers: List[FrozenLayer] = []
     for i in range(pack.n_layers):
-        b = pack.layer(i)
-        layers.append(FrozenLayer(
-            attn_norm=b.attn_norm,
-            qgkv=Weight(b.qgkv.values, b.qgkv.scale),
-            o=Weight(b.o.values, b.o.scale),
-            post_attention_norm=b.post_attention_norm,
-            ffn_norm=b.ffn_norm,
-            gate=Weight(b.gate.values, b.gate.scale),
-            up=Weight(b.up.values, b.up.scale),
-            down=Weight(b.down.values, b.down.scale),
-            post_ffw_norm=b.post_ffw_norm,
-        ))
+        if packed:
+            b = pack.layer_packed(i)
+            layers.append(FrozenLayer(
+                attn_norm=b.attn_norm,
+                qgkv=Weight.from_packed(b.qgkv),
+                o=Weight.from_packed(b.o),
+                post_attention_norm=b.post_attention_norm,
+                ffn_norm=b.ffn_norm,
+                gate=Weight.from_packed(b.gate),
+                up=Weight.from_packed(b.up),
+                down=Weight.from_packed(b.down),
+                post_ffw_norm=b.post_ffw_norm,
+            ))
+        else:
+            b = pack.layer(i)
+            layers.append(FrozenLayer(
+                attn_norm=b.attn_norm,
+                qgkv=Weight(b.qgkv.values, b.qgkv.scale),
+                o=Weight(b.o.values, b.o.scale),
+                post_attention_norm=b.post_attention_norm,
+                ffn_norm=b.ffn_norm,
+                gate=Weight(b.gate.values, b.gate.scale),
+                up=Weight(b.up.values, b.up.scale),
+                down=Weight(b.down.values, b.down.scale),
+                post_ffw_norm=b.post_ffw_norm,
+            ))
+    if packed:
+        emb = pack.token_embd_packed()
+        head = pack.output_packed()
+        return BaseModel(layers=layers, token_embd=Weight.from_packed(emb),
+                         output=Weight.from_packed(head), output_norm=pack.output_norm())
     emb = pack.token_embd()
     head = pack.output()
     return BaseModel(layers=layers, token_embd=Weight(emb.values, emb.scale),
@@ -344,7 +392,13 @@ def forward_hidden(input_ids: torch.Tensor, adapter: Optional[LoopAdapter], cfg:
     """Final normed hidden states [B, T, H] for the visit list of `cfg` (T=1 = unlooped base path)."""
     B, T = input_ids.shape
     emb = base.token_embd
-    rows = emb.values[input_ids].float() * float(emb.scale)
+    if emb.packed is not None:
+        # transient bf16 embedding table for this forward only (2.5 GiB for the real base); freed here
+        table = emb.dequant()
+        rows = table[input_ids].float() * float(emb.scale)
+        del table
+    else:
+        rows = emb.values[input_ids].float() * float(emb.scale)
     R = rms_norm_weightless(rows, geo.rms_eps)
 
     masks: Dict[Tuple[bool, int], torch.Tensor] = {}
