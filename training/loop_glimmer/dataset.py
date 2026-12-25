@@ -18,11 +18,15 @@ positions are masked.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 BOS_TEXT = "<|begin_of_text|>"
+# The packs carry the transformers chat template, whose `{% generation %}` ... `{% endgeneration %}`
+# extension tags (the assistant-span tracker) emit nothing but are a syntax error to plain jinja2.
+_GENERATION_TAG_RE = re.compile(r"\{%-?\s*(?:end)?generation\s*-?%\}")
 DEFAULT_REASONING_EFFORT = "medium"
 DEFAULT_CURRENT_DATE = "2026-12-23"
 
@@ -86,6 +90,8 @@ def render_chat(
 ) -> str:
     """Render `messages` with the Amuse chat template (text-only; no tools)."""
     import jinja2
+
+    template = _GENERATION_TAG_RE.sub("", template)
 
     def raise_exception(msg: str):
         raise ValueError(msg)
