@@ -166,6 +166,16 @@ class DatasetTests(unittest.TestCase):
         ], add_generation_prompt=False)
         self.assertEqual(tok.encode(full), ex.input_ids)
 
+    def test_render_chat_accepts_generation_tags(self):
+        # the packs' transformers chat template wraps the assistant span in {% generation %} tags
+        tpl = TPL.replace(
+            "{{ m.content }}<|eot|>",
+            "{% if m.role == 'assistant' %}{% generation %}{{ m.content }}<|eot|>{% endgeneration %}"
+            "{% else %}{{ m.content }}<|eot|>{% endif %}",
+        )
+        msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "42"}]
+        self.assertEqual(render_chat(tpl, msgs), render_chat(TPL, msgs))
+
     def test_truncation_and_drop(self):
         tok = CharTokenizer()
         item = {"prompt": "hello", "answer": "world"}
